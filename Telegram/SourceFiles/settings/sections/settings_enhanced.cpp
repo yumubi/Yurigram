@@ -53,6 +53,7 @@ https://github.com/TDesktop-x64/tdesktop/blob/dev/LEGAL
 #include "history/history.h"
 #include "iv/iv_instance.h"
 #include "main/main_session.h"
+#include "mcp/mcp_settings_ui.h"
 #include "layout/layout_item_base.h"
 #include "facades.h"
 #include "styles/style_chat_helpers.h"
@@ -1135,6 +1136,9 @@ struct DecodeEnhancedSettingsResult {
 		setupTranslation(AddEnhancedGroup(page, tr::lng_settings_translation()));
 		setupVoiceChat(page);
 		setupOther(AddEnhancedGroup(page, tr::lng_settings_other()));
+		Mcp::SetupSettings(
+			AddEnhancedGroup(page, tr::lng_settings_mcp()),
+			controller());
 
 		Ui::ResizeFitChild(this, page);
 	}

@@ -78,6 +78,7 @@ include(cmake/test_core_settings.cmake)
 include(cmake/test_export_formats.cmake)
 include(cmake/test_iv_editor_state.cmake)
 include(cmake/test_iv_editor_table_grid.cmake)
+include(cmake/test_mcp.cmake)
 include(cmake/test_text_contracts.cmake)
 include(cmake/test_wallet_card_tint.cmake)
 include(cmake/test_wallet_phrase_shares.cmake)
@@ -1693,6 +1694,28 @@ PRIVATE
     main/session/send_as_peers.h
     main/session/session_show.cpp
     main/session/session_show.h
+    mcp/mcp_core_args.cpp
+    mcp/mcp_core_args.h
+    mcp/mcp_core_http.cpp
+    mcp/mcp_core_http.h
+    mcp/mcp_core_protocol.cpp
+    mcp/mcp_core_protocol.h
+    mcp/mcp_core_scan.cpp
+    mcp/mcp_core_scan.h
+    mcp/mcp_core_text.cpp
+    mcp/mcp_core_text.h
+    mcp/mcp_history.cpp
+    mcp/mcp_history.h
+    mcp/mcp_media.cpp
+    mcp/mcp_media.h
+    mcp/mcp_server.cpp
+    mcp/mcp_server.h
+    mcp/mcp_settings.cpp
+    mcp/mcp_settings.h
+    mcp/mcp_settings_ui.cpp
+    mcp/mcp_settings_ui.h
+    mcp/mcp_tools.cpp
+    mcp/mcp_tools.h
     media/audio/media_audio.cpp
     media/audio/media_audio.h
     media/audio/media_audio_edit.cpp

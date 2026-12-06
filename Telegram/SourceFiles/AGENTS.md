@@ -278,6 +278,10 @@ This atlas divides Telegram Desktop's sources into named areas, ordered from fou
 - Paths: `SourceFiles/export/`
 - Exporting Telegram data: the settings and progress UI, the controller that walks chats and media through its own API wrapper, the export data model and the HTML and JSON writers. Other code only starts it and shows its top bar.
 
+### mcp — local MCP server for AI clients
+- Paths: `SourceFiles/mcp/`
+- The read-only MCP server on 127.0.0.1 that lets local AI clients search groups and channels of the active account: settings and token, the HTTP listener, the tools (chat lookup, history search with local scan, context, global search, media download) and the pure `mcp_core_*` parsers, protocol, formatters, history scanner and call queue tested by `test_mcp`. `Core::Application` owns the server; the settings page only edits its settings. It must not send, mark read or change anything in the account, and must not expose private chats.
+
 ## Features: peers and profiles
 
 ### boxes/peers — managing chats, channels and contacts

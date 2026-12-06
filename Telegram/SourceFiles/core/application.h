@@ -101,6 +101,10 @@ namespace Export {
 class Manager;
 } // namespace Export
 
+namespace Mcp {
+class Server;
+} // namespace Mcp
+
 namespace Calls {
 class Instance;
 } // namespace Calls
@@ -256,6 +260,9 @@ public:
 		return *_exportManager;
 	}
 	[[nodiscard]] bool exportPreventsQuit();
+	[[nodiscard]] Mcp::Server &mcpServer() const {
+		return *_mcpServer;
+	}
 
 	// Main::Session component.
 	Main::Session *maybePrimarySession() const;
@@ -473,6 +480,8 @@ private:
 	base::weak_qptr<Ui::BoxContent> _webProxyFallbackBox;
 
 	const std::unique_ptr<Tray> _tray;
+
+	std::unique_ptr<Mcp::Server> _mcpServer;
 
 	std::unique_ptr<Media::Player::FloatController> _floatPlayers;
 	rpl::lifetime _floatPlayerDelegateLifetime;

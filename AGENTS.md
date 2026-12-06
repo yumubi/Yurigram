@@ -260,6 +260,11 @@ local validation path. Use code review, static inspection, and any
 non-interactive build explicitly requested by the user; report runtime
 behavior as unverified for the user to check.
 
+Exception in this fork: agents may create, modify, build and run the
+standalone `test_mcp` unit-test executable (`cmake/test_mcp.cmake`,
+`Telegram/SourceFiles/tests/test_mcp.cc`) that checks the pure logic in
+`Telegram/SourceFiles/mcp/mcp_core_*`. Launching Telegram stays forbidden.
+
 ## Harness documentation
 
 Keep `Telegram/SourceFiles/test/README.md` a short mandatory guide, under

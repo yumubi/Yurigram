@@ -174,6 +174,23 @@
     "lng_bot_use_load_error": "Could not load chat Bots. Try again.",
     "lng_bot_use_no_chat_bots": "No added Bots are available in this chat.",
 
+    "lng_settings_mcp": "MCP Server",
+    "lng_settings_mcp_enable": "Enable MCP server",
+    "lng_settings_mcp_status": "Status",
+    "lng_settings_mcp_state_off": "Off",
+    "lng_settings_mcp_state_running": "Running at {address}",
+    "lng_settings_mcp_state_port_busy": "Port {port} is busy, choose another port",
+    "lng_settings_mcp_port": "Port",
+    "lng_settings_mcp_port_invalid": "Enter a port from 1024 to 65535.",
+    "lng_settings_mcp_copy_command": "Copy Claude Code command",
+    "lng_settings_mcp_command_copied": "Command copied. Run it in a terminal to add Yurigram to Claude Code.",
+    "lng_settings_mcp_copy_token": "Copy token",
+    "lng_settings_mcp_token_copied": "Token copied to clipboard.",
+    "lng_settings_mcp_regenerate_token": "Regenerate token",
+    "lng_settings_mcp_regenerate_confirm": "Generate a new token? AI clients using the old token will stop working until you update them.",
+    "lng_settings_mcp_regenerated": "New token generated.",
+    "lng_settings_mcp_about": "Lets AI clients on this computer search the history of your groups and channels. Private chats are never exposed. The server listens on 127.0.0.1 only and requires the token.",
+
     "lng_clear_recent_stickers_title": "Clear recent stickers",
     "lng_clear_recent_stickers_text": "Do you want to clear all your recent stickers?",
     "lng_clear_recent_stickers_confirm": "Clear All"

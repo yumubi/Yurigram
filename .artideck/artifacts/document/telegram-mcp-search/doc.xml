@@ -1,0 +1,301 @@
+<doc>
+  <h1 id="y0wX2swJ">Yurigram MCP：按聊天和时间段检索聊天记录（设计稿）</h1>
+  <p id="H1RstCS8">状态：2026-12-07 已批准，这份文档就是实现依据。</p>
+  <h2 id="Xv-ygwDH">意图</h2>
+  <p id="yIey5JKg">做一个你自己用的 Yurigram 版本，内置 MCP 服务，让本机的 AI 客户端替你翻群组和频道的聊天记录。<b>场景（你说的）：</b>开发时遇到问题，或者忽然想起某件事以前在群里讨论过：有人提过靠谱的想法，有过有用的讨论，可你自己翻不出来。这时让 AI 按群、按时间段、按关键词把那段讨论找回来，连同上下文读懂后告诉你。</p>
+  <p id="ldNBsogy">为什么不直接用 Telegram 自带的搜索：服务器搜索按空格切词，中文句子中间的词经常搜不到（<a href="https://bugs.telegram.org/c/724">bugs.telegram.org/c/724</a>，来自用户反馈，我没有实测）；而你记得的往往只是大意和大概的时间（<i>我的猜测</i>）。所以这个功能的价值在两点：<b>中文关键词能可靠命中</b>；<b>AI 能把一段时间的原始讨论整段拿来读</b>。</p>
+  <h2 id="opW8EveR">目标、非目标、不能出的问题</h2>
+  <h3 id="WHystQMP">目标</h3>
+  <ul id="VHheU93K">
+    <li>在 Claude Code 这类本机 AI 客户端里说一句话，AI 就能在指定的群或频道、指定的时间段里找回讨论，中文关键词也能可靠命中。</li>
+    <li>不给关键词时，AI 能按时间段把整段消息读走，用来总结。</li>
+    <li>AI 能看任意一条命中消息的前后文，必要时能打开消息里的图片和文件。</li>
+    <li>能跨所有群和频道按关键词搜（这一项受服务器中文分词的限制，见「搜索策略」）。</li>
+    <li>在 Yurigram 设置里一个开关打开，复制一条命令就能接入 Claude Code。</li>
+  </ul>
+  <h3 id="MiYZfl7F">非目标</h3>
+  <ul id="ogsKlXNp">
+    <li>任何写操作：发消息、标记已读、加群。</li>
+    <li>私聊、与机器人的对话、收藏夹（Saved Messages）。</li>
+    <li>本地全文索引、语义或向量检索。AI 自己读原文；本地索引留作第二期再议。</li>
+    <li>远程访问、stdio 接入、多账号参数。</li>
+    <li>跨群按人查。单个群里可以按发送者过滤。</li>
+    <li>自动下载媒体，以及已下载文件的自动清理。</li>
+  </ul>
+  <h3 id="UpZqqGw1">不能出的问题（出了就算失败）</h3>
+  <ul id="zi7i9JFX">
+    <li>本机的其他程序或浏览器网页，不经授权就读到聊天记录。</li>
+    <li>漏搜了却回答「没找到」：每次结果都要如实说明覆盖到哪一天、有没有截断、是不是只用了服务器搜索。</li>
+    <li>MCP 的请求让账号长时间被限流：请求一个接一个地发，遇到 <code>FLOOD_WAIT</code> 立刻停下并告诉 AI。</li>
+    <li>拖慢或卡住 Yurigram 的正常使用。</li>
+  </ul>
+  <h2 id="wS5t-u6x">约束</h2>
+  <ul id="Nut7Huaz">
+    <li>仓库的 <code>AGENTS.md</code> 是上游维护者的规则，<code>CLAUDE.md</code> 指向它。它规定 agent 不得创建、修改或运行测试用例，也不得启动 Telegram 做运行验证。在你的分支里放开一条：agent 可以为 <code>mcp/</code> 的纯逻辑写和跑单元测试（见「验证」）。不启动 Telegram 这一条不变，运行效果由你来验证。</li>
+    <li>Telegram Desktop 本地不保存完整历史，所有数据都实时从 Telegram 服务器取，受服务器限流约束。</li>
+    <li>从源码编译任何 Telegram 客户端，都要用自己的 <code>api_id</code> / <code>api_hash</code>（在 my.telegram.org 申请），配置时传给 CMake（见 <code>docs/building-mac.md</code>）。MCP 本身不需要额外凭据。</li>
+    <li>这台 Mac 还没有构建环境，第一次准备依赖要几个小时、几十 GB 磁盘。agent 只编 Debug，不编 Release（<code>AGENTS.md</code>）；Release 由你来编（见「构建与交付」）。</li>
+    <li>简单的开关和值存在 KV prefs（<code>writePref</code> / <code>readPref</code>）里，不往二进制设置流中间插字段（<code>AGENTS.md</code>）。</li>
+    <li>新增的源码区域要在源码地图 <code>Telegram/SourceFiles/AGENTS.md</code> 里登记（<code>AGENTS.md</code>）。</li>
+  </ul>
+  <h2 id="lZFKo44N">设计</h2>
+  <h3 id="vvzyInRF">结构</h3>
+  <mermaid id="D9JSOREs">flowchart LR
+  client[&quot;本机 AI 客户端&lt;br/&gt;Claude Code 等&quot;] --&gt;|&quot;POST /mcp&lt;br/&gt;127.0.0.1 + Bearer token&quot;| server[&quot;MCP 服务&lt;br/&gt;HTTP + JSON-RPC&quot;]
+  subgraph yuri[&quot;Yurigram 进程（主线程）&quot;]
+    server --&gt; tools[&quot;工具分发&quot;]
+    tools --&gt; fetch[&quot;历史拉取 / 本地扫描&lt;br/&gt;内存缓存&quot;]
+    tools --&gt; media[&quot;媒体下载&quot;]
+    fetch --&gt; session[&quot;当前活动账号会话&quot;]
+    media --&gt; session
+  end
+  session --&gt;|&quot;messages.search / searchGlobal&lt;br/&gt;messages.getHistory / 文件下载&quot;| tg[(&quot;Telegram 服务器&quot;)]</mermaid>
+  <p id="GVrzyOQC">MCP 服务是 Yurigram 进程里的应用级组件，跑在主线程的 Qt 事件循环上，和 MTProto 回调在同一个线程，不需要加锁。每次工具调用都用当时的活动账号会话发请求；没登录或本地密码处于锁定状态时，返回错误。</p>
+  <h3 id="69NI1LRd">接入与安全</h3>
+  <ul id="RxwGiGed">
+    <li>用 <code>QTcpServer</code> 只监听 <code>127.0.0.1</code>，默认端口 <code>18765</code>，可在设置里改；端口被占用时，设置页显示错误。</li>
+    <li>MCP 走 Streamable HTTP：<code>POST /mcp</code> 接收 JSON-RPC，直接回 <code>application/json</code>；不提供 SSE 流，<code>GET</code> 返回 405。支持的方法：<code>initialize</code>、<code>notifications/initialized</code>、<code>ping</code>、<code>tools/list</code>、<code>tools/call</code>。</li>
+    <li>每个请求都必须带 <code>Authorization: Bearer &lt;token&gt;</code>，否则返回 401。带了 <code>Origin</code> 头、但来源不是 localhost / 127.0.0.1 的请求一律返回 403，这是 MCP 规范要求的 DNS rebinding 防护。请求体上限 1 MB。</li>
+    <li>token 是 32 字节随机数，第一次打开服务时生成；设置页可以复制，也可以重新生成。</li>
+    <li>只读：只调用读取类接口。<code>messages.getHistory</code> 不会把消息标为已读。</li>
+  </ul>
+  <h3 id="yGqXKx6x">聊天的标识与范围</h3>
+  <ul id="ishak_W_">
+    <li>只允许群组（包括超级群和论坛）和频道；私聊、机器人、收藏夹一律拒绝。</li>
+    <li><code>chat</code> 参数接受 <code>list_chats</code> 返回的 id，也接受 <code>@username</code>（由服务器解析，可以是你没加入的公开群或频道）。</li>
+  </ul>
+  <h3 id="RGu2nvCs">工具</h3>
+  <p id="0pRJbQUa"><ref verify="telegram-mcp-search" to="RJkS7yMXOUXekHha8BFWC" /> 实现差异：论坛里的 <code>get_message_context</code> 按消息 id 取前后消息，不限定同一话题；每条消息标「话题 #」。</p>
+  <table id="Ws10RBNG">
+    <tr>
+      <th>
+        <p>工具</p>
+      </th>
+      <th>
+        <p>参数</p>
+      </th>
+      <th>
+        <p>做什么</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p><code>list_chats</code></p>
+      </td>
+      <td>
+        <p><code>query</code>（可选，名称或 @用户名片段）、<code>limit</code>（默认 20）</p>
+      </td>
+      <td>
+        <p>在本地已加载的聊天列表里找群组和频道，返回 id、类型（群 / 超级群 / 论坛 / 频道）、标题、@username。聊天列表还没加载完时，在结果里注明。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>search_messages</code></p>
+      </td>
+      <td>
+        <p><code>chat</code>（必填）、<code>query</code>、<code>from</code>、<code>to</code>、<code>sender</code>（用户 id 或 @username）、<code>topic_id</code>（论坛话题）、<code>limit</code>（默认 100，上限 500）、<code>cursor</code></p>
+      </td>
+      <td>
+        <p>核心工具。有 <code>query</code> 时，服务器搜索和本地扫描一起用；没有 <code>query</code> 时，按时间正序返回时间段内的全部消息。见「搜索策略」。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>get_message_context</code></p>
+      </td>
+      <td>
+        <p><code>chat</code>、<code>message_id</code>、<code>before</code>、<code>after</code>（默认各 10，上限各 50）</p>
+      </td>
+      <td>
+        <p>返回这条消息和它前后的消息，按时间正序。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>search_global</code></p>
+      </td>
+      <td>
+        <p><code>query</code>（必填）、<code>from</code>、<code>to</code>、<code>type</code>（groups / channels / all，默认 all）、<code>limit</code>、<code>cursor</code></p>
+      </td>
+      <td>
+        <p>用 <code>messages.searchGlobal</code> 跨所有群组和频道搜，排除私聊。只走服务器搜索。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p><code>download_media</code></p>
+      </td>
+      <td>
+        <p><code>chat</code>、<code>message_id</code></p>
+      </td>
+      <td>
+        <p>把这条消息的图片或文件下载到本机，返回绝对路径；图片同时作为图片内容返回。见「查看文件和图片」。</p>
+      </td>
+    </tr>
+  </table>
+  <h3 id="_jxRmyZD">搜索策略</h3>
+  <p id="XyAgdCVr"><ref verify="telegram-mcp-search" to="RJkS7yMXOUXekHha8BFWC" /> 实现差异：服务器搜索每次只取一页；所有调用排队一个个执行，超过 180 秒即停止、不返回部分结果；每个聊天只缓存一段连续的历史。</p>
+  <p id="BnlLBbv5"><code>search_messages</code> 带 <code>query</code> 时，按下面的步骤：</p>
+  <steps id="Ctc16luP">
+    <step id="s_tzfef58d" title="服务器搜索">
+      <p>调用 <code>messages.search</code>，带上时间段、发送者和话题。</p>
+    </step>
+    <step id="s_kpa5nkv3" title="本地扫描">
+      <p>用 <code>messages.getHistory</code> 把时间段内的消息拉下来，对正文和文件名做不区分大小写的子串匹配；<code>query</code> 里用空格隔开的几个词必须全部出现。有 <code>sender</code> 或 <code>topic_id</code> 时，在本地一起过滤。</p>
+    </step>
+    <step id="s_mtqam9u3" title="合并">
+      <p>两边结果按消息 id 去重，按时间正序返回，每条标明命中来源（服务器 / 扫描）。</p>
+    </step>
+  </steps>
+  <ul id="LI9nZKxi">
+    <li>扫描上限：单次调用最多扫 10,000 条。没给时间段，或时间段里的消息超过上限时，从时间段末尾往前扫到上限为止，结果头部写明「已扫描到 YYYY-MM-DD HH:MM，更早的没扫」，AI 可以缩小时间段，或用 cursor 接着扫。</li>
+    <li>缓存：拉过的消息按聊天缓存在内存里，只在这次运行内有效，退出就清空。AI 换关键词再搜时，已经覆盖的时间段不再重新拉。</li>
+    <li>没有 <code>query</code> 时：只用 <code>getHistory</code>，按时间正序分页返回时间段内的全部消息；时间段也没给时，返回最近的消息。</li>
+    <li><code>search_global</code> 只有服务器搜索，结果头部会提示「中文可能漏，指定聊天后可以用本地扫描」。</li>
+    <li>限流：请求一个接一个地发；遇到 <code>FLOOD_WAIT</code> 立刻停下，把已经拿到的结果、要等的秒数和 cursor 一起返回。</li>
+  </ul>
+  <h3 id="ekd-43KV">返回格式</h3>
+  <p id="WFaqzlSr">每次调用返回一段纯文本，比 JSON 更省 AI 的上下文。头部说明：聊天名、覆盖的时间段、命中数和服务器给的总数估计、是否截断、下一页的 cursor、消息链接模板。后面每条消息一块，例如：</p>
+  <codeblock id="1P10N2hN" lang="text">聊天：Rust 中文社区（超级群，id -1001234567890）
+时间段：2026-11-01 00:00 ~ 2026-11-30 23:59（+08:00）
+关键词：连接池  命中 3 条（服务器 1，扫描 3）  已扫描到 2026-11-01 00:00，无截断
+链接：https://t.me/c/1234567890/&lt;消息 id&gt;
+
+#4560 2026-11-12 21:03 李四 (@lisi, id 223344)
+sqlx 的连接池在 tokio 多运行时下会出问题，建议……
+
+#4567 2026-11-12 21:10 张三 (@zhangsan, id 123456) 回复 #4560
+我们后来换成了 deadpool，连接池按 worker 分开就好了
+[文件：benchmark.png，图片，312 KB，未下载]</codeblock>
+  <ul id="DNu3XIfw">
+    <li>时间用本地时区。参数里没写时区的日期时间，也按本地时区解释；<code>to</code> 只写日期时，包含当天。</li>
+    <li>转发的消息标明「转发自 X」；服务消息（入群、改名等）跳过。</li>
+    <li>媒体只给描述：类型、文件名、大小；已经在本地缓存的，附上本地路径。</li>
+  </ul>
+  <h3 id="HtxO_qcM">查看文件和图片</h3>
+  <ul id="YLjPgSVA">
+    <li><code>download_media</code> 把文件下载到 Yurigram 数据目录下的 <code>mcp-media/&lt;聊天 id&gt;/</code>，返回绝对路径；已经下载过的直接返回路径。</li>
+    <li>图片同时作为 MCP 图片内容返回，读不了本地文件的客户端也能看到；其他文件只返回路径、类型和大小。</li>
+    <li>单个文件上限 50 MB，超过就返回错误并说明文件大小；下载失败或超过 120 秒，也返回错误。</li>
+    <li>开了「禁止保存内容」的群和频道：文字照常可读；<code>download_media</code> 拒绝下载，并说明原因。这和 Yurigram 现在的行为一致（这类消息不显示下载按钮）；消息描述里也不附本地路径。</li>
+  </ul>
+  <h3 id="LnBGrAIG">设置页</h3>
+  <p id="Zldym0Tn"><ref verify="telegram-mcp-search" to="RJkS7yMXOUXekHha8BFWC" /> 实现差异：这组设置的文字只有英文。</p>
+  <ul id="zBTzuaA7">
+    <li>在增强设置页（<code>settings/sections/settings_enhanced.cpp</code>）里加一组「MCP 服务」：开关（默认关）、端口、token（显示 / 复制 / 重新生成）、「复制 Claude Code 添加命令」按钮、运行状态（运行中 / 端口被占用）。</li>
+    <li>按钮复制的命令：</li>
+  </ul>
+  <codeblock id="WHjzDVFz" lang="bash">claude mcp add --transport http yurigram http://127.0.0.1:18765/mcp --header &quot;Authorization: Bearer &lt;token&gt;&quot;</codeblock>
+  <ul id="E6AbS2NP">
+    <li>这些设置是应用级的，不随账号切换，存在 KV prefs 里。</li>
+    <li>新增文案按 BotUse 的做法写进 <code>Telegram/Resources/langs/lang.strings</code> 和 <code>localization/en.json</code>。</li>
+  </ul>
+  <h3 id="TaEhLDnW">代码放置</h3>
+  <ul id="wSoCh5Uj">
+    <li>新目录 <code>Telegram/SourceFiles/mcp/</code>：HTTP 与 JSON-RPC、工具分发、历史拉取与扫描缓存、消息格式化、媒体下载、设置读写。</li>
+    <li>在 <code>Core::Application</code> 里创建，随设置启动和停止。</li>
+    <li>源文件加进 <code>Telegram/CMakeLists.txt</code>；在 <code>Telegram/SourceFiles/AGENTS.md</code> 里登记 <code>mcp</code> 区域。</li>
+  </ul>
+  <h3 id="vP1wsqx7">构建与交付</h3>
+  <p id="AmN2bzba"><ref verify="telegram-mcp-search" to="RJkS7yMXOUXekHha8BFWC" /> 实现差异：没有让你执行 <code>sudo xcode-select</code>，依赖准备和编译都通过 <code>DEVELOPER_DIR</code> 指向 Xcode；<code>out/</code> 暂用测试 API 凭据配置。</p>
+  <steps id="-TL5WlnX">
+    <step id="s_f0qi6t9m" title="你：申请凭据">
+      <p>在 my.telegram.org 申请 <code>api_id</code> / <code>api_hash</code>。只写进本地的 CMake 配置，不提交进仓库。配置 <code>out/</code> 之前必须拿到；写代码和准备依赖不用等它。</p>
+    </step>
+    <step id="s_b7ygajlm" title="你：切换 Xcode">
+      <p>执行 <code>sudo xcode-select -s /Applications/Xcode.app/Contents/Developer</code>。这是唯一需要你密码的一步。</p>
+    </step>
+    <step id="s_vaazzm4l" title="agent：准备依赖">
+      <p>补装缺的构建工具（ninja、nasm、meson 等），按 <code>docs/building-mac.md</code> 在后台跑依赖准备，出错由 agent 处理。</p>
+    </step>
+    <step id="s_6xhpfbgi" title="agent：Debug 编译">
+      <p>配置 <code>out/</code> 时带上你的凭据和 <code>-D DESKTOP_APP_DISABLE_AUTOUPDATE=ON</code>；开发期每次改动后编 Debug。</p>
+    </step>
+    <step id="s_b799rg8b" title="你：Release 编译">
+      <p>日常用的版本由你在本机编 Release（命令由 agent 提供），装到 <code>/Applications</code>。Release 的登录数据在系统的应用数据目录里，不在构建目录中。</p>
+    </step>
+  </steps>
+  <h2 id="pHatMszM">留给实现者</h2>
+  <ul id="GwscFZAt">
+    <li>文件怎么拆、类叫什么名字、HTTP 解析的细节、要不要支持 keep-alive。</li>
+    <li>支持哪些 MCP 协议版本、怎么协商：按实现时的规范来，至少支持 2025-06-18；客户端请求的版本在支持范围内就原样回，否则回支持的最新版。</li>
+    <li>文本、发送者、媒体信息从哪里取：是把结果交给 <code>session.data()</code> 处理后读 <code>HistoryItem</code>，还是直接解析 MTP 消息。</li>
+    <li>缓存的数据结构和总量上限（建议约 5 万条，最久没用的先淘汰）。</li>
+    <li>普通群升级成超级群后，升级前那段历史要不要合并进来。</li>
+    <li>消息链接怎么生成：公开的用 <code>t.me/&lt;username&gt;/&lt;id&gt;</code>，私有的用 <code>t.me/c/&lt;id&gt;/&lt;id&gt;</code>。</li>
+  </ul>
+  <h2 id="gC8dk1uB">验证</h2>
+  <p id="7NKhMl_c"><ref verify="telegram-mcp-search" to="RJkS7yMXOUXekHha8BFWC" /> 实现差异：测试程序叫 <code>test_mcp</code>（仿照仓库现有的 <code>cmake/test_*.cmake</code>），不是 <code>td_mcp_test</code>。</p>
+  <ul id="nFQSAsWM">
+    <li>开发期：每次改动后跑 <code>cmake --build out --config Debug --target Telegram</code> 编译通过，再做代码审查。</li>
+    <li>单元测试：给 <code>mcp/</code> 的纯逻辑写单元测试，覆盖 JSON-RPC 解析与错误码、日期参数和时区边界、中文子串匹配、消息格式化（含「已扫描到哪天 / 是否截断」的头部）。做成一个独立的测试程序 <code>td_mcp_test</code>，仿照 <code>td_gram_test</code>，不打进主程序。同一个分支里修改 <code>AGENTS.md</code>，写明允许这一项。</li>
+    <li>运行效果由你在 Yurigram 里验证：打开服务，在 Claude Code 里添加，然后按下面的验收清单过一遍。「不拖慢 Yurigram」这一条在 Release 版上验。</li>
+  </ul>
+  <ol id="c7pJ00sM">
+    <li><code>list_chats</code> 能找到你的某个中文群。</li>
+    <li>在这个群里用一个中文词搜最近一周，能命中 Telegram 自带搜索搜不到的消息。</li>
+    <li>不带关键词拉一天的消息，条数和顺序都对。</li>
+    <li><code>get_message_context</code> 能拿到命中消息前后各 10 条。</li>
+    <li><code>download_media</code> 能拿到一张图片，AI 能描述图里的内容。</li>
+    <li>用 curl 不带 token、或带错误 token 请求，都被拒绝。</li>
+    <li>传一个私聊的 id，被拒绝。</li>
+    <li><code>search_global</code> 能用英文或技术名词搜到结果。</li>
+    <li>在开了「禁止保存内容」的群里，文字能读到，<code>download_media</code> 被拒绝，并说明原因。</li>
+  </ol>
+  <h2 id="-x5B0EO6">过程中用到的文档</h2>
+  <ul id="eU-lAenu">
+    <li>就是这份文档：<code>document/telegram-mcp-search</code>（<code>.artideck/artifacts/document/telegram-mcp-search/doc.xml</code>）。三轮问题和一次实现前审阅都在这里完成，结论已经全部写进上面的正文和下面的「决策记录」。2026-12-07 在终端里批准：最后一轮全部按推荐项。</li>
+  </ul>
+  <h2 id="WJBDbI2w">决策记录</h2>
+  <ul id="YB32yVbx">
+    <li>在 Yurigram 基础上做你自己的版本，新增 MCP 能力给 AI 客户端用。（你定的）</li>
+    <li>核心能力：在指定频道 / 群聊里，按指定时间段检索聊天记录。（你定的）</li>
+    <li>只在本机个人使用：内置本地 HTTP MCP 服务，只监听 127.0.0.1。（你定的）</li>
+    <li>AI 只能读群组和频道，私聊不可见。（你接受了推荐）</li>
+    <li>工具含跨所有群组和频道的全局搜索。（你定的）</li>
+    <li>媒体不自动下载，但要给出文件信息，AI 想看时能看到：用 <code>download_media</code> 按需下载，返回本机路径，图片同时直接返回。（你定的，具体做法你接受了推荐）</li>
+    <li>中文搜索用「服务器搜索 + 本地扫描」，扫描结果在本次运行内缓存；本地全文索引不做。（你接受了推荐）</li>
+    <li>「遇到了一个人」按「遇到了一个问题」的笔误处理：按话题找讨论，不做跨群按人查。（你接受了推荐）</li>
+    <li>在这台 Mac 上搭本地 Debug 构建环境。（你接受了推荐）</li>
+    <li>本机连接也要带 token，并校验 Origin；服务默认关闭。（我的判断）</li>
+    <li>MCP 只读；数据来自当前活动账号，不做多账号参数；本地密码锁定时拒绝服务。（我的判断）</li>
+    <li>默认端口 18765；单次默认 100 条、上限 500 条；单次最多扫描 10,000 条；单个文件上限 50 MB。（我的判断）</li>
+    <li>返回纯文本而不是 JSON，以节省 AI 的上下文。（我的判断）</li>
+    <li>代码放在 <code>Telegram/SourceFiles/mcp/</code>，设置入口放在增强设置页，设置存在 KV prefs。（我的判断）</li>
+    <li>你的版本编译时关闭自动更新（<code>-D DESKTOP_APP_DISABLE_AUTOUPDATE=ON</code>），否则上游 Yurigram 发新版时，会把带 MCP 的这个版本覆盖掉。（我的判断，审阅时发现）</li>
+    <li>api_id / api_hash 由你去 my.telegram.org 申请，只写进本地配置。（你接受了推荐）</li>
+    <li>构建环境：你切换 Xcode（sudo），其余依赖准备由 agent 在后台跑。（你接受了推荐）</li>
+    <li>开发期 agent 编 Debug；日常用的 Release 由你在本机编。（你接受了推荐）</li>
+    <li>开了「禁止保存内容」的聊天：文字可读，媒体拒绝下载。（你接受了推荐）</li>
+    <li>在你的分支里改 <code>AGENTS.md</code>，允许 agent 为 <code>mcp/</code> 纯逻辑写和跑单元测试（<code>td_mcp_test</code>）；仍然不启动 Telegram。（你接受了推荐）</li>
+  </ul>
+  <h2 id="1jmISUCO">批准</h2>
+  <p id="6a2Cr7fc">这份设计是否可以按此实现？<ask id="approve"><option value="approve">批准</option><option value="revise">修改</option></ask></p>
+  <h2 id="O9ZoQO7m">实现结论</h2>
+  <p id="oY4o8lwZ"><ref verify="telegram-mcp-search" to="RJkS7yMXOUXekHha8BFWC" /></p>
+  <p id="OtDeryc0">和设计稿不同的地方：</p>
+  <ul id="f2KhN6bV">
+    <li>带关键词时服务器搜索每次只取一页（最多 100 条），本地扫描是主力：两边按 id 合并、翻页一致。若常搜服务器能匹配而子串匹配不到的英文变形词，就不对。</li>
+    <li>扫描过的消息交给 Telegram 数据层，留在内存里直到退出：与客户端自己的搜索一致，改为直接解析原始消息改动较大。若长期开着并反复扫大群、在意内存，就不对。</li>
+    <li>论坛里的上下文按消息 id 取，不限同一话题，只加了「话题 #」标注。若常在活跃论坛里找讨论，就不对。</li>
+    <li>设置页「MCP 服务」的文字只有英文，与 BotUse 的做法一致。若希望中文界面显示中文，就不对。</li>
+    <li>所有调用排队一个个执行；限流期间新调用立刻回复等待秒数；超过 180 秒停止、不返回部分结果。若希望并行搜索，就不对。</li>
+  </ul>
+  <p id="KIYiVadS">设计稿留给实现者的点，这样定了：</p>
+  <ul id="O1Vtogus">
+    <li>文件拆分：纯逻辑在 <code>mcp/mcp_core_*</code>（参数、HTTP、JSON-RPC、格式化、历史扫描与缓存、调用队列），由 <code>test_mcp</code> 覆盖；依赖会话的部分在 <code>mcp_history</code>、<code>mcp_tools</code>、<code>mcp_media</code>、<code>mcp_server</code>、<code>mcp_settings*</code>。支持 keep-alive，同一连接上的请求按顺序处理。</li>
+    <li>协议版本：支持 2025-11-25、2025-06-18、2025-03-26；客户端请求的在其中就原样回，否则回 2025-11-25。</li>
+    <li>数据来源：结果交给 <code>session.data()</code> 处理后读 <code>HistoryItem</code>。</li>
+    <li>缓存：每个聊天一段连续历史，总量上限 5 万条，最久没用的聊天先淘汰；接着上次停下的位置续扫会并进同一段。</li>
+    <li>升级过的群：不合并旧群历史；扫描或倒序浏览到超级群开头时，结果里写明旧群的 chat id，AI 可以接着查旧群。</li>
+    <li>消息链接：公开的用 <code>t.me/&lt;username&gt;/&lt;id&gt;</code>，私有的用 <code>t.me/c/&lt;id&gt;/&lt;id&gt;</code>。</li>
+  </ul>
+  <p id="rbeAtyvu">过程中遇到的坑：</p>
+  <ul id="hvm2FDWJ">
+    <li>依赖准备的最后一步（Rust 库）每次都报 <code>E0463 can&apos;t find crate for zeroize_derive</code>。根因是 Xcode 27.2 的链接器在部署目标 12.0 时给 dylib 用 chained fixups，产出的过程宏被 dyld 拒绝加载（mis-aligned LINKEDIT string pool）。准备脚本里给 cargo 指定了一个加 <code>-Wl,-no_fixup_chains</code> 的链接器包装；你在本机编 Release 时如果重新准备依赖，要用同一个包装。</li>
+    <li>网络不稳时用部分克隆拉依赖，11 个子模块检出中途断掉、工作区为空，configure 报找不到 CMakeLists；从 HEAD 恢复后正常。</li>
+    <li>单元测试程序没有预编译头，核心文件要自己包含 <code>base/assertion.h</code>，也不能用 <code>crl::guard</code>。</li>
+  </ul>
+</doc>
+
