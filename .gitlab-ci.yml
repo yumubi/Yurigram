@@ -1,133 +1,76 @@
-# GitLab CI for Yurigram — Linux build, ported from .github/workflows/linux.yml.
+# GitLab CI for the Yurigram mirror at gitlab.com/shaman2077c/tgram.
 #
-# Two jobs on gitlab.com shared runners (docker executor, docker:dind):
+# Heavy packaging (Windows / macOS builds) stays on GitHub Actions, where the
+# public repo gets unlimited hosted minutes:
+#   https://github.com/Revincx/Yurigram/blob/dev/.github/workflows/win.yml
+#   https://github.com/Revincx/Yurigram/blob/dev/.github/workflows/mac.yml
 #
-#   build-image  Builds the RockyLinux 8 toolchain image (all static libraries)
-#                and pushes it to this project's Container Registry as
-#                $CI_REGISTRY_IMAGE/centos_env:latest.
-#                - Runs automatically when Telegram/build/docker/centos_env/** changes.
-#                - Manual in every other pipeline.
+# This pipeline only runs the repository's own lightweight source checks from
+# tools/rules/ against the branch diff — no compilation, minutes used: ~1-2.
 #
-#   build-linux  Runs the app build inside that image and uploads the binaries
-#                as job artifacts.
-#                - Auto-runs on every branch push.
+#   rules-check  Stages the branch diff against the target branch and runs
+#                python3 tools/rules/hook.py --staged (house layout / column
+#                width / banned-function / comment rules for changed product
+#                sources), plus the git-hook commit-message rule.
 #
-# First-time setup (one-off):
-#   1. Settings > CI/CD > Variables — add TDESKTOP_API_ID and TDESKTOP_API_HASH
-#      (masked, protected if you like).
-#   2. Settings > CI/CD > General pipelines — set Timeout to 3h (cold build on
-#      the 2-vCPU small runner is slow; the ccache cache below warms it up).
-#   3. Trigger `build-image` manually once, then `build-linux` (or just push).
-#
-# NOTE: cold `build-image` recompiles every library (~2h on a small runner);
-# the buildx layer cache below makes later runs incremental.
+# No CI/CD variables are required.
 
 workflow:
   rules:
-    - if: $CI_PIPELINE_SOURCE == "web"
-    - if: $CI_PIPELINE_SOURCE == "schedule"
-    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
-      when: never
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH
 
 stages:
-  - image
-  - build
+  - check
 
 variables:
-  GIT_SUBMODULE_STRATEGY: recursive
-  GIT_DEPTH: "50"
-  DOCKER_DRIVER: overlay2
-  DOCKER_HOST: tcp://docker:2376
-  DOCKER_TLS_CERTDIR: "/certs"
-  DOCKER_TLS_VERIFY: "1"
-  DOCKER_CERT_PATH: "/certs/client"
-  BUILDKIT_PROGRESS: plain
-  IMAGE_BASE: $CI_REGISTRY_IMAGE/centos_env
+  GIT_DEPTH: "200"
+  GIT_SUBMODULE_STRATEGY: none
+  TARGET_BRANCH: "dev"
 
-build-image:
-  stage: image
-  image: docker:27
-  services:
-    - docker:27-dind
-  timeout: 3h
-  rules:
-    - changes:
-        - Telegram/build/docker/centos_env/**/*
-      when: on_success
-    - when: manual
-  cache:
-    - key: buildx-$CI_COMMIT_REF_SLUG
-      paths:
-        - .buildx-cache
+rules-check:
+  stage: check
+  image: python:3.12-slim
+  timeout: 15m
   script:
-    - docker context create yurigram-dind
-    - docker buildx create --name yurigram-builder --driver docker-container --use "yurigram-dind"
-    - apk add --no-cache python3 py3-pip
-    - pip3 install --break-system-packages "jinja2>=3.1.6"
-    - (cd Telegram/build/docker/centos_env && DEBUG= LTO= python3 gen_dockerfile.py) > Dockerfile.rendered
-    # Cache mounts (dnf/ccache) are cold per run; layer cache is what we persist.
+    - apt-get update -qq && apt-get install -y -qq git >/dev/null
+    - git --version
+    # The tool needs the C++ parser from the repo's own pinned requirements.
+    - pip install --no-cache-dir -r tools/rules/requirements.txt
+    # Fetch the target branch even when the push carries it (shallow clone).
+    - git fetch -q origin "$TARGET_BRANCH" 2>/dev/null || true
+    # Stage everything the branch adds/changes vs the base so hook --staged
+    # (which reads `git diff --cached`) sees the whole branch, not just HEAD.
+    # Diff base: for a push event GitLab provides the previous commit
+    # (CI_COMMIT_BEFORE_SHA, all-zero on a new branch); for an MR event use
+    # the merge base with the target branch.
     - >
-      docker buildx build
-      --push
-      -f "$PWD/Dockerfile.rendered"
-      -t "$IMAGE_BASE:latest"
-      --cache-from type=local,src=$PWD/.buildx-cache
-      --cache-to type=local,dest=$PWD/.buildx-cache-new,mode=max
-      Telegram/build/docker/centos_env
-    - rm -rf .buildx-cache && mv .buildx-cache-new .buildx-cache
-  after_script:
-    - docker buildx rm yurigram-builder || true
-
-build-linux:
-  stage: build
-  image: docker:27
-  services:
-    - docker:27-dind
-  timeout: 3h
-  rules:
-    - if: $CI_COMMIT_BRANCH
-  cache:
-    - key: ccache-$CI_COMMIT_REF_SLUG
-      paths:
-        - .ccache
-  script:
-    - test -n "$TDESKTOP_API_ID" || (echo "Set the TDESKTOP_API_ID CI/CD variable (Settings > CI/CD > Variables)." && exit 1)
-    - test -n "$TDESKTOP_API_HASH" || (echo "Set the TDESKTOP_API_HASH CI/CD variable (Settings > CI/CD > Variables)." && exit 1)
-    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-    - docker pull "$IMAGE_BASE:latest"
-    - mkdir -p .ccache
-    - >
-      docker run --rm
-      -u "$(id -u)"
-      -v "$PWD:/usr/src/tdesktop"
-      -v "$PWD/.ccache:/ccache"
-      -e CCACHE_DIR=/ccache
-      -e CCACHE_DISABLE=0
-      -e CCACHE_MAXSIZE=10G
-      -e CONFIG=Release
-      "$IMAGE_BASE:latest"
-      /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh
-      -D CMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
-      -D CMAKE_C_FLAGS_DEBUG="-O0 -fuse-ld=lld"
-      -D CMAKE_CXX_FLAGS_DEBUG="-O0 -fuse-ld=lld"
-      -D CMAKE_COMPILE_WARNING_AS_ERROR=ON
-      -D CMAKE_EXE_LINKER_FLAGS="-s"
-      -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
-      -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF
-      -D TDESKTOP_API_ID="$TDESKTOP_API_ID"
-      -D TDESKTOP_API_HASH="$TDESKTOP_API_HASH"
-    - |
-      if test -f out/Release/Yurigram && test -x out/Release/TelegramHelpers/TelegramWidgetHelper; then
-        echo "Build successfully done! :)"
-        echo "File size of out/Release/Yurigram: $(stat -c %s out/Release/Yurigram) bytes."
+      if [ -n "$CI_COMMIT_BEFORE_SHA" ] && [ "$CI_COMMIT_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+        BASE="$CI_COMMIT_BEFORE_SHA";
       else
-        echo "Build error, Yurigram or TelegramWidgetHelper is missing."
-        exit 1
+        BASE=$(git merge-base origin/"$TARGET_BRANCH" HEAD 2>/dev/null || echo "HEAD~1");
       fi
-  artifacts:
-    name: "Yurigram-$CI_COMMIT_REF_SLUG"
-    paths:
-      - out/Release/Yurigram
-      - out/Release/TelegramHelpers/TelegramWidgetHelper
-    expire_in: 1 week
+      echo "Checking diff $BASE..$CI_COMMIT_SHA"
+    # Reset the index to the base and stage the branch diff onto it: the hook
+    # reads `git diff --cached` (index vs HEAD) = exactly the branch changes.
+    - git reset -q --mixed "$BASE" && git diff --binary "$BASE" HEAD > /tmp/branch.diff && git apply --cached /tmp/branch.diff
+    - python3 tools/rules/hook.py --staged
+    - >
+      if git diff --quiet "$BASE" HEAD -- tools/rules/ tools/clangtidy/compile_db.py; then
+        echo "Hook files unchanged; commit-message rule not applicable.";
+      else
+        echo "Commits touching hook files must have a [git-hook] subject:";
+        git log --format='%h %s' "$BASE"..HEAD -- tools/rules/ tools/clangtidy/compile_db.py;
+        git log --format='%s' "$BASE"..HEAD -- tools/rules/ tools/clangtidy/compile_db.py
+          | grep -q '^\[git-hook\] ' && echo OK || exit 1;
+      fi
+  rules:
+    # Skip docs-only and metadata-only changes.
+    - changes:
+        - "**/*.cpp"
+        - "**/*.h"
+        - "**/*.mm"
+        - "**/*.cxx"
+        - "tools/rules/**"
+      when: on_success
+    - when: never
