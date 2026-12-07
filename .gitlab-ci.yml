@@ -65,11 +65,12 @@ build-image:
     - docker buildx create --name yurigram-builder --driver docker-container --use "yurigram-dind"
     - apk add --no-cache python3 py3-pip
     - pip3 install --break-system-packages "jinja2>=3.1.6"
-    - (cd Telegram/build/docker/centos_env && DEBUG= LTO= python3 gen_dockerfile.py) > Telegram/build/docker/centos_env/Dockerfile
+    - (cd Telegram/build/docker/centos_env && DEBUG= LTO= python3 gen_dockerfile.py) > Dockerfile.rendered
     # Cache mounts (dnf/ccache) are cold per run; layer cache is what we persist.
     - >
       docker buildx build
       --push
+      -f "$PWD/Dockerfile.rendered"
       -t "$IMAGE_BASE:latest"
       --cache-from type=local,src=$PWD/.buildx-cache
       --cache-to type=local,dest=$PWD/.buildx-cache-new,mode=max
