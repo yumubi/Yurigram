@@ -1,0 +1,208 @@
+# Azure Pipelines for Yurigram — Windows x64 installer package.
+# Mirrors .github/workflows/win.yml; build only, artifact only
+# (GitHub Release / Telegram update publishing stays in the GitHub workflow).
+#
+# Free tier: public repo => 10 parallel hosted jobs, unlimited minutes.
+# Trigger it from the Azure DevOps UI (Run pipeline) with the release tag,
+# or via REST once this file exists on the default branch.
+
+trigger: none
+pr: none
+
+parameters:
+  - name: tag
+    type: string
+    default: master
+    displayName: 'Release tag / ref to build (refs/tags/vX.Y.Z or branch)'
+
+variables:
+  REPO_NAME: Yurigram
+  ARCH: x64
+  ARTIFACT_ARCH: x64
+
+jobs:
+  - job: windows_x64
+    displayName: Windows x64
+    pool:
+      vmImage: windows-latest
+
+    variables:
+      TBUILD: $(Agent.BuildDirectory)\TBuild
+      LibrariesPath: $(TBUILD)\Libraries\win64
+      ARTIFACT_NAME: Yurigram_Win_$(tag)_x64
+
+    timeoutInMinutes: 360
+
+    steps:
+      - checkout: self
+        submodules: recursive
+        fetchDepth: 0
+
+      - powershell: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          # The _Instances registry is how vswhere finds Visual Studio.
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+        displayName: 'Clean up preinstalled software.'
+
+      - script: |
+          if exist "D:\" (
+            set "TBUILD_TARGET=D:\TBuild"
+          ) else (
+            set "TBUILD_TARGET=%USERPROFILE%\TBuild"
+          )
+          if not exist "%TBUILD_TARGET%\Libraries" mkdir "%TBUILD_TARGET%\Libraries"
+          if not exist "%TBUILD_TARGET%\tmp" mkdir "%TBUILD_TARGET%\tmp"
+          mklink /d "$(TBUILD)" "%TBUILD_TARGET%"
+          echo ##vso[task.setvariable variable=TBUILD_TARGET]%TBUILD_TARGET%
+          echo TEMP=%TBUILD_TARGET%\tmp>>%AGENT_TEMPDIRECTORY%\.tmpdir
+          setx TEMP %TBUILD_TARGET%\tmp /m >nul 2>&1 || set "TEMP=%TBUILD_TARGET%\tmp"
+          set "TMP=%TBUILD_TARGET%\tmp"
+          echo ##vso[task.setvariable variable=TEMP]%TBUILD_TARGET%\tmp
+          echo ##vso[task.setvariable variable=TMP]%TBUILD_TARGET%\tmp
+        displayName: 'Prepare directories.'
+
+      - bash: |
+          SDK="$(grep "SDK version" "$(Build.SourcesDirectory)/docs/building-win.md" | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK"
+          echo "##vso[task.setvariable variable=SDK;isOutput=true]${SDK}"
+          echo "$(sha256sum $(Build.SourcesDirectory)/Telegram/build/prepare/prepare.py | awk '{ print $1 }')" >> CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')
+          echo "##vso[task.setvariable variable=CACHE_KEY]${CACHE_KEY}"
+        name: setup
+        displayName: 'First set up.'
+
+      - task: PowerShell@2
+        displayName: 'Native Tools Command Prompt (msvc-dev-cmd).'
+        inputs:
+          targetType: inline
+          script: |
+            # msvc-dev-cmd equivalent: import VS environment for the host/target triplet.
+            & "$env:ProgramFiles (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Out-String -Stream | ForEach-Object {
+              $vsPath = $_.Trim()
+              if ($vsPath) {
+                $module = Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
+                Import-Module $module
+                Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+                Write-Host "##vso[task.setvariable variable=VSDEVCMD_LOADED]true"
+              }
+            }
+          pwsh: false
+
+      - script: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+        displayName: 'NuGet sources.'
+
+      - task: Cache@2
+        displayName: 'Restore ThirdParty cache.'
+        inputs:
+          key: 'windows-x64-third-party-$(CACHE_KEY)'
+          restoreKeys: 'windows-x64-third-party-'
+          path: $(TBUILD)\ThirdParty
+
+      - task: Cache@2
+        displayName: 'Restore libraries cache.'
+        inputs:
+          key: 'windows-x64-libs-v3-$(CACHE_KEY)'
+          restoreKeys: 'windows-x64-libs-v3-'
+          path: |
+            $(LibrariesPath)\*
+            !$(LibrariesPath)\cache_keys
+            !$(LibrariesPath)\[qQ]t[_-]*
+            $(LibrariesPath)\cache_keys\*
+            !$(LibrariesPath)\cache_keys\[qQ]t[_-]*
+
+      - task: Cache@2
+        displayName: 'Restore Qt cache.'
+        inputs:
+          key: 'windows-x64-qt6-$(CACHE_KEY)'
+          restoreKeys: 'windows-x64-qt6-'
+          path: |
+            $(LibrariesPath)\[qQ]t[_-]*
+            $(LibrariesPath)\cache_keys\[qQ]t[_-]*
+
+      - script: |
+          call "$(TBUILD)\$(REPO_NAME)\Telegram\build\prepare\win.bat" skip-debug skip-dump-syms silent
+        displayName: 'Libraries.'
+
+      - powershell: |
+          bash -lc 'find "$LibrariesPath" \( \( ! \( -name "*.lib" -o -name "*.a" -o -name "*.exe" -o -name "*.h" -o -name "*.hpp" -o -name "*.inc" -o -name "*.cmake" -o -path "*/include/*" -o -path "*/gas-preprocessor/*" -o -path "*/local/lib/pkgconfig/*" -o -path "*/nv-codec-headers/*" -o -path "*/objects-*" -o -path "*/cache_keys/*" -o -path "*/patches/*" -o -path "*/src/wallet_engine/*" -o \( \( -path "*/tlottie/*" -o -path "*/wallet-engine/*" \) ! -path "*/target/*" \) \) -type f \) -o \( -empty ! -path "*/tlottie/*" ! -path "*/wallet-engine/*" \) \) -delete'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cacheDirectories = @(
+            "$env:TBUILD\ThirdParty\msys64\var\cache\pacman\pkg",
+            "$env:TBUILD\ThirdParty\msys64\tmp",
+            "$env:USERPROFILE\.nuget\packages",
+            "$env:LOCALAPPDATA\NuGet\http-cache",
+            "$env:LOCALAPPDATA\NuGet\plugins-cache",
+            "$env:LOCALAPPDATA\NuGet\v3-cache",
+            "$env:LOCALAPPDATA\pip\Cache",
+            "$env:LOCALAPPDATA\npm-cache",
+            "$env:ProgramData\chocolatey\cache"
+          )
+          foreach ($path in $cacheDirectories) {
+            if (Test-Path -LiteralPath $path) {
+              Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-PSDrive -PSProvider FileSystem |
+            Select-Object Name,
+              @{ Name = 'FreeGiB'; Expression = { [math]::Round($_.Free / 1GB, 2) } },
+              @{ Name = 'UsedGiB'; Expression = { [math]::Round($_.Used / 1GB, 2) } } |
+            Format-Table -AutoSize
+        displayName: 'Free up some disk space.'
+
+      - script: |
+          cd $(TBUILD)\$(REPO_NAME)\Telegram
+          call configure.bat ^
+          -G "Ninja Multi-Config" ^
+          -D TDESKTOP_API_ID="$(TDESKTOP_API_ID)" ^
+          -D TDESKTOP_API_HASH="$(TDESKTOP_API_HASH)" ^
+          -D CMAKE_C_FLAGS="/WX" ^
+          -D CMAKE_CXX_FLAGS="/WX" ^
+          -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT:STRING= ^
+          -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF ^
+          -D YURIGRAM_BUILD_UPDATE_TOOLS=ON ^
+          -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF ^
+          -D DESKTOP_APP_NO_PDB=ON -U DESKTOP_APP_DISABLE_X11_INTEGRATION
+          if errorlevel 1 exit /b 1
+
+          cmake --build ..\out --config Release --parallel
+        displayName: 'Telegram Desktop build.'
+        env:
+          TDESKTOP_API_ID: $(TDESKTOP_API_ID)
+          TDESKTOP_API_HASH: $(TDESKTOP_API_HASH)
+
+      - script: |
+          set OUT=$(TBUILD)\$(REPO_NAME)\out\Release
+          mkdir artifact
+          move %OUT%\Yurigram.exe artifact/
+          copy /Y "%OUT%\Updater.exe" artifact\
+          if errorlevel 1 exit /b 1
+          mkdir artifact\modules\x64
+          copy /Y "%OUT%\modules\x64\TelegramWidgetHelper.exe" "artifact\modules\x64\"
+          if errorlevel 1 exit /b 1
+        displayName: 'Move artifact.'
+
+      - task: ArchiveFiles@2
+        displayName: 'Package release artifact.'
+        inputs:
+          rootFolderOrFile: 'artifact'
+          includeRootFolder: false
+          archiveType: zip
+          archiveFile: '$(ARTIFACT_NAME).zip'
+
+      - task: PublishPipelineArtifact@1
+        displayName: 'Upload artifact (installer package zip).'
+        inputs:
+          targetPath: '$(ARTIFACT_NAME).zip'
+          artifact: '$(ARTIFACT_NAME)'
+          artifactType: pipeline
