@@ -61,8 +61,8 @@ build-image:
       paths:
         - .buildx-cache
   script:
-    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-    - docker buildx create --name yurigram-builder --driver docker-container --use
+    - docker context create yurigram-dind
+    - docker buildx create --name yurigram-builder --driver docker-container --use "yurigram-dind"
     - apk add --no-cache python3 py3-pip
     - pip3 install --break-system-packages "jinja2>=3.1.6"
     - (cd Telegram/build/docker/centos_env && DEBUG= LTO= python3 gen_dockerfile.py) > Telegram/build/docker/centos_env/Dockerfile
