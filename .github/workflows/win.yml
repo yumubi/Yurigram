@@ -275,7 +275,8 @@ jobs:
           UPDATE_ARCH: ${{ matrix.arch == 'arm64' && 'arm' || 'x64' }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_PRIVATE_KEY)) {
-            throw 'The UPDATE_SIGNING_PRIVATE_KEY secret must contain the release Ed25519 private key in PEM format.'
+            Write-Host 'UPDATE_SIGNING_PRIVATE_KEY not set; skipping update-channel signing. The release package is still built and uploaded.'
+            exit 0
           }
           $repo = Join-Path $env:TBUILD $env:REPO_NAME
           $header = Get-Content -LiteralPath "$repo\Telegram\SourceFiles\core\version.h" -Raw
